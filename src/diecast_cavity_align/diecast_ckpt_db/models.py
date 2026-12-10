@@ -27,6 +27,14 @@ class RuleVersionNotFoundError(KeyError):
     """Raised when a requested die calibration rule version does not exist."""
 
 
+class ShotNotPostedError(KeyError):
+    """Raised when a withdrawal targets a shot that has no committed ledger row."""
+
+
+class WithdrawalConflictError(RuntimeError):
+    """Raised when a withdrawal loses a race against rule rollback or a stale revision."""
+
+
 @dataclass(frozen=True)
 class DieRuleRecord:
     """Versioned die thermal calibration rule propagated across pipeline modules."""
@@ -120,3 +128,69 @@ class AuditEventRecord:
     batch_key: str
     detail_json: str
     created_at_ms: int
+
+
+@dataclass(frozen=True)
+class ShotLedgerEntry:
+    """One exact 24-bit-fixed-point contribution row of a posted shot reading."""
+
+    shot_id: str
+    batch_key: str
+    rule_version: str
+    zone_id: str
+    channel_id: str
+    event_ts_ms: int
+    seq: int
+    q_flux: str
+    q_temp_c: str
+    q_flow_lpm: str
+    status: str = "posted"
+    withdraw_key: str | None = None
+    withdrawn_at_ms: int | None = None
+    ledger_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ledger_id": self.ledger_id, "shot_id": self.shot_id, "batch_key": self.batch_key,
+            "rule_version": self.rule_version, "zone_id": self.zone_id, "channel_id": self.channel_id,
+            "event_ts_ms": self.event_ts_ms, "seq": self.seq, "q_flux": self.q_flux,
+            "q_temp_c": self.q_temp_c, "q_flow_lpm": self.q_flow_lpm, "status": self.status,
+            "withdraw_key": self.withdraw_key, "withdrawn_at_ms": self.withdrawn_at_ms,
+        }
+
+
+@dataclass(frozen=True)
+class ShotWithdrawalRecord:
+    """Durable, idempotent receipt for a single shot-cycle withdrawal."""
+
+    withdraw_key: str
+    shot_id: str
+    batch_key: str
+    rule_version: str
+    reason: str
+    revision: int
+    state_digest: str
+    withdrawn_rows: int
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "withdraw_key": self.withdraw_key,
+            "shot_id": self.shot_id,
+            "batch_key": self.batch_key,
+            "rule_version": self.rule_version,
+            "reason": self.reason,
+            "revision": self.revision,
+            "state_digest": self.state_digest,
+            "withdrawn_rows": self.withdrawn_rows,
+            "created_at_ms": self.created_at_ms,
+        }
+
+
+@dataclass(frozen=True)
+class WithdrawalOutcome:
+    """Result of persisting a shot withdrawal; ``replayed`` marks an idempotent retry."""
+
+    record: ShotWithdrawalRecord
+    applied: bool
+    idempotent_replay: bool

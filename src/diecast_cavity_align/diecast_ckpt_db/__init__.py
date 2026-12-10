@@ -11,6 +11,11 @@ from .models import (
     RollbackOutcome,
     RuleVersionNotFoundError,
     ShotCommitRecord,
+    ShotLedgerEntry,
+    ShotNotPostedError,
+    ShotWithdrawalRecord,
+    WithdrawalConflictError,
+    WithdrawalOutcome,
 )
 from .service import DiecastCheckpointStore
 
@@ -26,4 +31,9 @@ __all__ = [
     "RollbackOutcome",
     "RuleVersionNotFoundError",
     "ShotCommitRecord",
+    "ShotLedgerEntry",
+    "ShotNotPostedError",
+    "ShotWithdrawalRecord",
+    "WithdrawalConflictError",
+    "WithdrawalOutcome",
 ]

@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import hashlib
 import json
 import math
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from diecast_cavity_align.cavity_flux_norm.models import NormalizedFluxSample
 from diecast_cavity_align.shot_cycle_loader.models import CavityReading, ShotFlags
@@ -24,10 +24,44 @@ QUANT_24 = Decimal("1e-24")
 DIGEST_QUANT = Decimal("1e-18")
 
 
+def quantize_fixed24(value: float) -> Decimal:
+    """Quantize a float contribution to the same 24-digit fixed-point form used at ingestion."""
+    return _quant24(value)
+
+
 def _quant24(value: float) -> Decimal:
     with localcontext() as ctx:
         ctx.prec = _DEC_PREC
         return Decimal(repr(float(value))).quantize(QUANT_24, rounding=ROUND_HALF_EVEN)
+
+
+def subtract_quantized_point(
+    acc: QuantizedZoneAccumulator,
+    q_flux: Decimal,
+    q_temp_c: Decimal,
+    q_flow_lpm: Decimal,
+) -> QuantizedZoneAccumulator:
+    """Remove one exact quantized contribution from an accumulator in its current anchor frame.
+
+    Algebraically the exact inverse of ``_add_point``: moments are re-expressed in the
+    accumulator's existing anchor, so removing a point that was the historical minimum keeps
+    the anchor stable while the final mean/variance/digest still match a never-ingested run.
+    """
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        new_count = acc.count - 1
+        if new_count <= 0:
+            return QuantizedZoneAccumulator(
+                acc.zone_id, acc.rule_version, 0, Decimal(0), Decimal(0), Decimal(0),
+                Decimal(0), Decimal(0), acc.retracted_count + 1,
+            )
+        delta = q_flux - acc.anchor_flux
+        return QuantizedZoneAccumulator(
+            acc.zone_id, acc.rule_version, new_count, acc.anchor_flux,
+            acc.sum_delta_flux - delta, acc.sum_sq_delta_flux - delta * delta,
+            acc.sum_temp_c - q_temp_c, acc.sum_flow_lpm - q_flow_lpm,
+            acc.retracted_count + 1,
+        )
 
 
 def _shift_accumulator(acc: QuantizedZoneAccumulator, target_anchor: Decimal) -> tuple[Decimal, Decimal]:
@@ -77,9 +111,10 @@ class DieZoneReducer:
         self._target_flux = float(target_flux_kw_m2)
         self._zones = dict(accumulators)
 
-    def _add_point(self, zone_id: str, flux: float, temp_c: float, flow_lpm: float) -> None:
+    def _add_quantized_point(
+        self, zone_id: str, qf: Decimal, qt: Decimal, qw: Decimal
+    ) -> None:
         acc = self._zones.get(zone_id) or QuantizedZoneAccumulator.empty(zone_id, self._rule_version)
-        qf, qt, qw = _quant24(flux), _quant24(temp_c), _quant24(flow_lpm)
         with localcontext() as ctx:
             ctx.prec = _DEC_PREC
             if acc.count == 0:
@@ -102,6 +137,17 @@ class DieZoneReducer:
                     acc.retracted_count,
                 )
         self._zones[zone_id] = updated
+
+    def _add_point(self, zone_id: str, flux: float, temp_c: float, flow_lpm: float) -> None:
+        self._add_quantized_point(zone_id, _quant24(flux), _quant24(temp_c), _quant24(flow_lpm))
+
+    def ingest_quantized_points(
+        self, points: Iterable[tuple[str, Decimal, Decimal, Decimal]]
+    ) -> dict[str, ZoneThermalSummary]:
+        """Ingest already-24-digit-quantized contributions (e.g. restored from the shot ledger)."""
+        for zone_id, q_flux, q_temp, q_flow in points:
+            self._add_quantized_point(zone_id, q_flux, q_temp, q_flow)
+        return self.summarize_all()
 
     def merge_accumulators(
         self, left: QuantizedZoneAccumulator, right: QuantizedZoneAccumulator
@@ -175,6 +221,15 @@ class DieZoneReducer:
                 self._zones[zone_id] = incoming if existing is None else self.merge_accumulators(existing, incoming)
         return self.summarize_all()
 
+    def merge_accumulator_map(
+        self, accumulators: Mapping[str, QuantizedZoneAccumulator]
+    ) -> dict[str, QuantizedZoneAccumulator]:
+        """Merge a per-batch zone accumulator map into this reducer, returning the live map."""
+        for zone_id, incoming in accumulators.items():
+            existing = self._zones.get(zone_id)
+            self._zones[zone_id] = incoming if existing is None else self.merge_accumulators(existing, incoming)
+        return self._zones
+
     def retract_reading(self, reading: CavityReading) -> RetractionReceipt:
         acc = self._zones.get(reading.zone_id)
         if acc is None or acc.count <= 0:
@@ -184,21 +239,7 @@ class DieZoneReducer:
                 f"Retraction {reading.shot_id} rule_version={reading.rule_version} != {self._rule_version}"
             )
         qf, qt, qw = _quant24(reading.flux_kw_m2), _quant24(reading.mold_temp_c), _quant24(reading.coolant_flow_lpm)
-        with localcontext() as ctx:
-            ctx.prec = _DEC_PREC
-            new_count = acc.count - 1
-            if new_count == 0:
-                updated = QuantizedZoneAccumulator(
-                    acc.zone_id, acc.rule_version, 0, Decimal(0), Decimal(0), Decimal(0),
-                    Decimal(0), Decimal(0), acc.retracted_count + 1,
-                )
-            else:
-                delta = qf - acc.anchor_flux
-                updated = QuantizedZoneAccumulator(
-                    acc.zone_id, acc.rule_version, new_count, acc.anchor_flux,
-                    acc.sum_delta_flux - delta, acc.sum_sq_delta_flux - delta * delta,
-                    acc.sum_temp_c - qt, acc.sum_flow_lpm - qw, acc.retracted_count + 1,
-                )
+        updated = subtract_quantized_point(acc, qf, qt, qw)
         self._zones[reading.zone_id] = updated
         summary = self.summarize_zone(updated)
         return RetractionReceipt(reading.shot_id, reading.zone_id, True, summary.count, summary.mean_flux, summary.digest)

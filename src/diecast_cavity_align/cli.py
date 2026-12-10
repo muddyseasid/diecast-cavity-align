@@ -48,6 +48,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("DIECAST_DB_PATH", ":memory:"),
         help="SQLite WAL file path",
     )
+
+    p_withdraw = sub.add_parser(
+        "withdraw",
+        help="Withdraw a posted bad shot and recompute corrected statistics and valve openings",
+    )
+    p_withdraw.add_argument("--db", default=os.environ.get("DIECAST_DB_PATH", ":memory:"), help="SQLite path")
+    p_withdraw.add_argument("--shot-id", required=True, help="Posted shot cycle identifier to withdraw")
+    p_withdraw.add_argument("--batch-key", default=None, help="Optional batch key disambiguator")
+    p_withdraw.add_argument("--reason", default="", help="Withdrawal reason recorded in audit")
+    p_withdraw.add_argument("--withdraw-key", default=None, help="Client idempotency key for retry safety")
+    p_withdraw.add_argument("--expected-revision", type=int, default=None, help="Optimistic checkpoint revision")
     return parser
 
 
@@ -83,6 +94,22 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object]]:
         bench = CavityReplayBench()
         report = bench.run_fault_replay(num_shots=int(args.shots), seed=int(args.seed))
         return (0 if report.all_passed else 1), report.to_dict()
+
+    if args.command == "withdraw":
+        engine = DiecastAlignmentEngine(db_path=args.db)
+        try:
+            payload = engine.withdraw_shot(
+                shot_id=args.shot_id,
+                reason=args.reason,
+                withdraw_key=args.withdraw_key,
+                expected_revision=args.expected_revision,
+                batch_key=args.batch_key,
+            )
+            return 0, payload
+        except Exception as exc:  # CLI diagnostic boundary: surface structured error JSON
+            return 1, {"error": f"{type(exc).__name__}: {exc}", "shot_id": args.shot_id}
+        finally:
+            engine.close()
 
     if args.command == "serve":
         engine = DiecastAlignmentEngine(db_path=args.db)

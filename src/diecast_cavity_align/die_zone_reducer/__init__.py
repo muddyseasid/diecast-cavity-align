@@ -7,7 +7,7 @@ from .models import (
     ShardReductionPacket,
     ZoneThermalSummary,
 )
-from .service import DieZoneReducer
+from .service import DieZoneReducer, quantize_fixed24, subtract_quantized_point
 
 __all__ = [
     "DieZoneReducer",
@@ -16,4 +16,6 @@ __all__ = [
     "RuleVersionMismatchError",
     "ShardReductionPacket",
     "ZoneThermalSummary",
+    "quantize_fixed24",
+    "subtract_quantized_point",
 ]

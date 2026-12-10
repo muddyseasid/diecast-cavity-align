@@ -180,6 +180,76 @@ class CavityReplayBench:
         max_delta = max(max(s.max_mean_delta, s.max_var_delta, s.max_flow_delta) for s in scenarios)
         return ParityAuditReport(len(ref_loaded.accepted), len(ref_sum), rule_version, self._tolerance, all(s.passed for s in scenarios), max_delta, tuple(scenarios))
 
+    def run_withdrawal_parity_drill(self, num_shots: int = 24, seed: int = 9907) -> dict[str, object]:
+        """End-to-end engine drill: withdraw a bad shot and compare against a never-submitted run."""
+        # Lazy import keeps the package DAG acyclic (engine depends on this bench facade).
+        from diecast_cavity_align.engine import DiecastAlignmentEngine
+
+        shots = self.generate_synthetic_shots(num_shots=num_shots, seed=seed, rule_version="v1")
+        anchor_shot = shots[0]
+        bad = CavityReading(
+            "shot-bad-withdraw", anchor_shot.event_ts_ms + 10_000, anchor_shot.event_ts_ms + 10_020,
+            "shard-late-bad", anchor_shot.zone_id, "tc-bad", anchor_shot.cavity_role,
+            120.0, 195.0, 12.0, ShotFlags.NORMAL, "v1",
+        )
+        watermark = bad.event_ts_ms + 100
+        bad_engine = DiecastAlignmentEngine(":memory:")
+        clean_engine = DiecastAlignmentEngine(":memory:")
+        try:
+            bad_out = bad_engine.process_shot_batch(
+                "drill-withdraw-batch", list(shots) + [bad], watermark_ts_ms=watermark
+            )
+            clean_out = clean_engine.process_shot_batch(
+                "drill-clean-batch", list(shots), watermark_ts_ms=watermark
+            )
+            withdrawal = bad_engine.withdraw_shot(bad.shot_id, reason="Fault replay bad shot withdrawal")
+            bad_view = bad_engine.get_checkpoint_view()
+            clean_view = clean_engine.get_checkpoint_view()
+            digest_match = (
+                bad_view["state_digest"] == clean_view["state_digest"]
+                and withdrawal["state_digest"] == clean_view["state_digest"]
+            )
+            max_var_delta = 0.0
+            max_flow_delta = 0.0
+            for zone_id, clean_summary in clean_view["zone_summaries"].items():
+                bad_summary = bad_view["zone_summaries"].get(zone_id)
+                if bad_summary is None:
+                    digest_match = False
+                    continue
+                max_var_delta = max(max_var_delta, abs(bad_summary["variance_flux"] - clean_summary["variance_flux"]))
+                max_flow_delta = max(
+                    max_flow_delta,
+                    abs(
+                        bad_view["flow_state"]["zone_flows"].get(zone_id, 0.0)
+                        - clean_view["flow_state"]["zone_flows"].get(zone_id, 0.0)
+                    ),
+                )
+            retry = bad_engine.withdraw_shot(bad.shot_id)
+            idempotent_replay = (
+                bool(retry["idempotent_replay"])
+                and retry["revision"] == withdrawal["revision"]
+                and retry["state_digest"] == withdrawal["state_digest"]
+            )
+            passed = (
+                digest_match
+                and max_var_delta <= self._tolerance
+                and max_flow_delta <= self._tolerance
+                and idempotent_replay
+                and withdrawal["revision"] == bad_out["revision"] + 1
+            )
+            return {
+                "passed": passed,
+                "digest_match": digest_match,
+                "max_var_delta": max_var_delta,
+                "max_flow_delta": max_flow_delta,
+                "idempotent_replay": idempotent_replay,
+                "withdrawal_revision": withdrawal["revision"],
+                "clean_revision": clean_out["revision"],
+            }
+        finally:
+            bad_engine.close()
+            clean_engine.close()
+
     def run_fault_replay(self, num_shots: int = 64, seed: int = 9907) -> FaultReplayReport:
         parity = self.run_parity_audit(num_shots=num_shots, seed=seed, high_offset_flux=1e6)
         store = DiecastCheckpointStore(":memory:")
@@ -201,7 +271,12 @@ class CavityReplayBench:
         finally:
             store.close()
         retract_ok = all(s.passed for s in parity.scenarios if s.scenario_name == "late_retraction_exactness")
-        return FaultReplayReport(parity, rb_ok, stale_rejected, retract_ok, parity.all_passed and rb_ok and stale_rejected and retract_ok)
+        withdrawal_drill = self.run_withdrawal_parity_drill(num_shots=max(16, num_shots // 2), seed=seed)
+        withdrawal_ok = bool(withdrawal_drill["passed"])
+        all_passed = parity.all_passed and rb_ok and stale_rejected and retract_ok and withdrawal_ok
+        return FaultReplayReport(
+            parity, rb_ok, stale_rejected, retract_ok, withdrawal_ok, all_passed,
+        )
 
     def benchmark_streaming(self, item_count: int = 800, batch_size: int = 40, seed: int = 9907) -> MemoryBenchResult:
         batch_size = max(1, int(batch_size))

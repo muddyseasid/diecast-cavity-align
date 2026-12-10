@@ -19,6 +19,11 @@ from .models import (
     RollbackOutcome,
     RuleVersionNotFoundError,
     ShotCommitRecord,
+    ShotLedgerEntry,
+    ShotNotPostedError,
+    ShotWithdrawalRecord,
+    WithdrawalConflictError,
+    WithdrawalOutcome,
 )
 
 SCHEMA_SQL = """
@@ -43,8 +48,34 @@ CREATE TABLE IF NOT EXISTS audit_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, rule_version TEXT NOT NULL,
     batch_key TEXT NOT NULL, detail_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shot_ledger (
+    ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shot_id TEXT NOT NULL, batch_key TEXT NOT NULL, rule_version TEXT NOT NULL,
+    zone_id TEXT NOT NULL, channel_id TEXT NOT NULL DEFAULT 'tc-01',
+    event_ts_ms INTEGER NOT NULL, seq INTEGER NOT NULL,
+    q_flux TEXT NOT NULL, q_temp_c TEXT NOT NULL, q_flow_lpm TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'posted',
+    withdraw_key TEXT, withdrawn_at_ms INTEGER,
+    UNIQUE(batch_key, shot_id, zone_id, channel_id),
+    FOREIGN KEY (batch_key) REFERENCES shot_commits(batch_key)
+);
+CREATE TABLE IF NOT EXISTS batch_accumulator_snapshots (
+    batch_key TEXT PRIMARY KEY, rule_version TEXT NOT NULL,
+    accumulators_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (batch_key) REFERENCES shot_commits(batch_key)
+);
+CREATE TABLE IF NOT EXISTS shot_withdrawals (
+    withdraw_key TEXT PRIMARY KEY,
+    shot_id TEXT NOT NULL, batch_key TEXT NOT NULL, rule_version TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL, state_digest TEXT NOT NULL,
+    withdrawn_rows INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+    UNIQUE(rule_version, shot_id)
+);
 CREATE INDEX IF NOT EXISTS idx_commits_version ON shot_commits(rule_version, status);
 CREATE INDEX IF NOT EXISTS idx_ckpts_version_rev ON cavity_checkpoints(rule_version, is_superseded, revision);
+CREATE INDEX IF NOT EXISTS idx_ledger_shot ON shot_ledger(shot_id, status);
+CREATE INDEX IF NOT EXISTS idx_ledger_version_status ON shot_ledger(rule_version, status);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_shot ON shot_withdrawals(rule_version, shot_id);
 """
 
 
@@ -152,6 +183,8 @@ class DiecastCheckpointStore:
         self, batch_key: str, rule_version: str, expected_revision: int, watermark_ts_ms: int,
         shot_count: int, payload_digest: str, state_digest: str,
         zone_summary: dict[str, Any], flow_state: dict[str, Any],
+        ledger_rows: list[ShotLedgerEntry] | tuple[ShotLedgerEntry, ...] | None = None,
+        batch_accumulators: dict[str, dict[str, Any]] | None = None,
     ) -> CommitOutcome:
         now = _now_ms()
         with self._write_tx() as cur:
@@ -172,6 +205,25 @@ class DiecastCheckpointStore:
                 (batch_key, rule_version, int(watermark_ts_ms), int(shot_count),
                  CommitStatus.COMMITTED.value, state_digest, payload_digest, now),
             )
+            if ledger_rows:
+                cur.executemany(
+                    "INSERT INTO shot_ledger "
+                    "(shot_id, batch_key, rule_version, zone_id, channel_id, event_ts_ms, seq, "
+                    " q_flux, q_temp_c, q_flow_lpm, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted')",
+                    [
+                        (
+                            row.shot_id, row.batch_key, row.rule_version, row.zone_id, row.channel_id,
+                            int(row.event_ts_ms), int(row.seq), row.q_flux, row.q_temp_c, row.q_flow_lpm,
+                        )
+                        for row in ledger_rows
+                    ],
+                )
+            if batch_accumulators is not None:
+                cur.execute(
+                    "INSERT INTO batch_accumulator_snapshots (batch_key, rule_version, accumulators_json, created_at_ms) "
+                    "VALUES (?, ?, ?, ?)",
+                    (batch_key, rule_version, json.dumps(batch_accumulators, sort_keys=True), now),
+                )
             self._insert_checkpoint(cur, rule_version, next_rev, watermark_ts_ms, zone_summary, flow_state, state_digest, now)
             self._log_audit(cur, "BATCH_COMMITTED", rule_version, batch_key, {"revision": next_rev, "shot_count": shot_count}, now)
             return CommitOutcome(batch_key, True, False, next_rev, rule_version, state_digest)
@@ -191,6 +243,167 @@ class DiecastCheckpointStore:
             self._insert_checkpoint(cur, rule_version, next_rev, int(row["watermark_ts_ms"]), updated_zone_summary, updated_flow_state, updated_digest, now)
             self._log_audit(cur, "BATCH_RETRACTED", rule_version, batch_key, {"reason": reason, "revision": next_rev}, now)
             return self._row_to_commit(cur.execute("SELECT * FROM shot_commits WHERE batch_key = ?", (batch_key,)).fetchone())
+
+    def get_commit(self, batch_key: str) -> ShotCommitRecord | None:
+        row = self._conn.execute("SELECT * FROM shot_commits WHERE batch_key = ?", (batch_key,)).fetchone()
+        return self._row_to_commit(row) if row is not None else None
+
+    def list_shot_ledger(
+        self,
+        shot_id: str | None = None,
+        rule_version: str | None = None,
+        batch_key: str | None = None,
+    ) -> list[ShotLedgerEntry]:
+        sql = "SELECT * FROM shot_ledger WHERE 1 = 1"
+        params: list[Any] = []
+        if shot_id is not None:
+            sql += " AND shot_id = ?"
+            params.append(shot_id)
+        if rule_version is not None:
+            sql += " AND rule_version = ?"
+            params.append(rule_version)
+        if batch_key is not None:
+            sql += " AND batch_key = ?"
+            params.append(batch_key)
+        sql += " ORDER BY batch_key ASC, seq ASC, ledger_id ASC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_ledger(r) for r in rows]
+
+    def get_batch_accumulators(self, batch_key: str) -> dict[str, dict[str, Any]] | None:
+        row = self._conn.execute(
+            "SELECT accumulators_json FROM batch_accumulator_snapshots WHERE batch_key = ?", (batch_key,)
+        ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(str(row["accumulators_json"]))
+        return payload if isinstance(payload, dict) else {}
+
+    def update_batch_accumulators(self, cur: sqlite3.Cursor, batch_key: str, accumulators_json: dict[str, Any], ts: int) -> None:
+        cur.execute(
+            "UPDATE batch_accumulator_snapshots SET accumulators_json = ? WHERE batch_key = ?",
+            (json.dumps(accumulators_json, sort_keys=True), batch_key),
+        )
+
+    def list_committed_batch_order(self, rule_version: str) -> list[str]:
+        """Return committed (not batch-retracted/superseded) batch keys in original commit order."""
+        rows = self._conn.execute(
+            "SELECT batch_key FROM shot_commits WHERE rule_version = ? AND status = ? ORDER BY rowid ASC",
+            (rule_version, CommitStatus.COMMITTED.value),
+        ).fetchall()
+        return [str(r["batch_key"]) for r in rows]
+
+    def get_shot_withdrawal(
+        self,
+        withdraw_key: str | None = None,
+        shot_id: str | None = None,
+        rule_version: str | None = None,
+    ) -> ShotWithdrawalRecord | None:
+        if withdraw_key is not None:
+            row = self._conn.execute("SELECT * FROM shot_withdrawals WHERE withdraw_key = ?", (withdraw_key,)).fetchone()
+            return self._row_to_withdrawal(row) if row is not None else None
+        if shot_id is not None and rule_version is not None:
+            row = self._conn.execute(
+                "SELECT * FROM shot_withdrawals WHERE rule_version = ? AND shot_id = ? ORDER BY created_at_ms ASC LIMIT 1",
+                (rule_version, shot_id),
+            ).fetchone()
+            return self._row_to_withdrawal(row) if row is not None else None
+        return None
+
+    def list_withdrawals(self, rule_version: str | None = None) -> list[ShotWithdrawalRecord]:
+        if rule_version:
+            rows = self._conn.execute(
+                "SELECT * FROM shot_withdrawals WHERE rule_version = ? ORDER BY created_at_ms ASC, rowid ASC",
+                (rule_version,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM shot_withdrawals ORDER BY created_at_ms ASC, rowid ASC"
+            ).fetchall()
+        return [self._row_to_withdrawal(r) for r in rows]
+
+    def record_shot_withdrawal(
+        self,
+        *,
+        withdraw_key: str,
+        shot_id: str,
+        batch_key: str,
+        rule_version: str,
+        reason: str,
+        expected_revision: int,
+        watermark_ts_ms: int,
+        withdrawn_row_ids: list[int],
+        corrected_batch_accumulators: dict[str, dict[str, Any]],
+        zone_summary: dict[str, Any],
+        flow_state: dict[str, Any],
+        state_digest: str,
+    ) -> WithdrawalOutcome:
+        """Atomically mark a shot withdrawn, correct batch accumulators, and append a checkpoint."""
+        now = _now_ms()
+        with self._write_tx() as cur:
+            active_row = cur.execute("SELECT version FROM die_rule_versions WHERE is_active = 1 LIMIT 1").fetchone()
+            if active_row is None or str(active_row["version"]) != rule_version:
+                raise WithdrawalConflictError(
+                    f"Withdrawal of shot '{shot_id}' targets {rule_version} but active version is "
+                    f"{str(active_row['version']) if active_row else '<none>'}; rollback won the conflict"
+                )
+            current_rev = self._current_revision(cur, rule_version)
+            if current_rev != int(expected_revision):
+                raise OptimisticLockError(
+                    f"Stale revision for withdrawal {shot_id}: expected={expected_revision}, actual={current_rev}"
+                )
+            existing_key = cur.execute(
+                "SELECT * FROM shot_withdrawals WHERE withdraw_key = ?", (withdraw_key,)
+            ).fetchone()
+            if existing_key is not None:
+                if str(existing_key["shot_id"]) == shot_id:
+                    return WithdrawalOutcome(self._row_to_withdrawal(existing_key), False, True)
+                raise IdempotencyConflictError(
+                    f"withdraw_key '{withdraw_key}' already bound to shot "
+                    f"'{existing_key['shot_id']}' and cannot be reused for '{shot_id}'"
+                )
+            existing_shot = cur.execute(
+                "SELECT * FROM shot_withdrawals WHERE rule_version = ? AND shot_id = ?", (rule_version, shot_id)
+            ).fetchone()
+            if existing_shot is not None:
+                record = self._row_to_withdrawal(existing_shot)
+                return WithdrawalOutcome(record, False, True)
+
+            batch_row = cur.execute("SELECT * FROM shot_commits WHERE batch_key = ?", (batch_key,)).fetchone()
+            if batch_row is None or str(batch_row["rule_version"]) != rule_version:
+                raise ShotNotPostedError(f"Shot '{shot_id}' batch '{batch_key}' is not a committed ledger batch")
+
+            placeholders = ",".join("?" for _ in withdrawn_row_ids)
+            cur.execute(
+                f"UPDATE shot_ledger SET status = 'withdrawn', withdraw_key = ?, withdrawn_at_ms = ? "
+                f"WHERE ledger_id IN ({placeholders}) AND status = 'posted'",
+                [withdraw_key, now, *withdrawn_row_ids],
+            )
+            for affected_batch, acc_payload in corrected_batch_accumulators.items():
+                self.update_batch_accumulators(cur, affected_batch, acc_payload, now)
+
+            next_rev = current_rev + 1
+            self._insert_checkpoint(
+                cur, rule_version, next_rev, int(watermark_ts_ms),
+                zone_summary, flow_state, state_digest, now,
+            )
+            cur.execute(
+                "INSERT INTO shot_withdrawals "
+                "(withdraw_key, shot_id, batch_key, rule_version, reason, revision, state_digest, "
+                " withdrawn_rows, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (withdraw_key, shot_id, batch_key, rule_version, reason, next_rev, state_digest,
+                 len(withdrawn_row_ids), now),
+            )
+            self._log_audit(
+                cur, "SHOT_WITHDRAWN", rule_version, batch_key,
+                {"shot_id": shot_id, "withdraw_key": withdraw_key, "reason": reason,
+                 "revision": next_rev, "withdrawn_rows": len(withdrawn_row_ids)},
+                now,
+            )
+            record = ShotWithdrawalRecord(
+                withdraw_key, shot_id, batch_key, rule_version, reason, next_rev,
+                state_digest, len(withdrawn_row_ids), now,
+            )
+            return WithdrawalOutcome(record, True, False)
 
     def rollback_to_version(self, target_version: str, reason: str = "") -> RollbackOutcome:
         now = _now_ms()
@@ -259,4 +472,25 @@ class DiecastCheckpointStore:
         return CavityCheckpointRecord(
             int(r["ckpt_id"]), str(r["rule_version"]), int(r["revision"]), int(r["watermark_ts_ms"]),
             str(r["zone_summary_json"]), str(r["flow_state_json"]), str(r["state_digest"]), int(r["created_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_ledger(r: sqlite3.Row) -> ShotLedgerEntry:
+        return ShotLedgerEntry(
+            shot_id=str(r["shot_id"]), batch_key=str(r["batch_key"]), rule_version=str(r["rule_version"]),
+            zone_id=str(r["zone_id"]), channel_id=str(r["channel_id"]), event_ts_ms=int(r["event_ts_ms"]),
+            seq=int(r["seq"]), q_flux=str(r["q_flux"]), q_temp_c=str(r["q_temp_c"]),
+            q_flow_lpm=str(r["q_flow_lpm"]), status=str(r["status"]),
+            withdraw_key=str(r["withdraw_key"]) if r["withdraw_key"] is not None else None,
+            withdrawn_at_ms=int(r["withdrawn_at_ms"]) if r["withdrawn_at_ms"] is not None else None,
+            ledger_id=int(r["ledger_id"]),
+        )
+
+    @staticmethod
+    def _row_to_withdrawal(r: sqlite3.Row) -> ShotWithdrawalRecord:
+        return ShotWithdrawalRecord(
+            withdraw_key=str(r["withdraw_key"]), shot_id=str(r["shot_id"]), batch_key=str(r["batch_key"]),
+            rule_version=str(r["rule_version"]), reason=str(r["reason"]), revision=int(r["revision"]),
+            state_digest=str(r["state_digest"]), withdrawn_rows=int(r["withdrawn_rows"]),
+            created_at_ms=int(r["created_at_ms"]),
         )

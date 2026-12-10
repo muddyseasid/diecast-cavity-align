@@ -64,6 +64,7 @@ class CoolingGradientScheduler:
         new_rule: CoolingLoopRule,
         restore_flows: Mapping[str, float] | None = None,
         restore_step: int | None = None,
+        restore_total_clipped_steps: int | None = None,
     ) -> int:
         """Switch or roll back rule version and purge any stale un-flushed micro-batch gradients."""
         purged_samples = sum(self._pending_weight.values())
@@ -76,6 +77,8 @@ class CoolingGradientScheduler:
             self._zone_flows = {z: _dec(v) for z, v in restore_flows.items()}
         if restore_step is not None:
             self._global_step = max(0, int(restore_step))
+        if restore_total_clipped_steps is not None:
+            self._total_clipped_steps = max(0, int(restore_total_clipped_steps))
         return purged_samples
 
     def accumulate_micro_batch(

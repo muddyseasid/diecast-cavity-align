@@ -12,8 +12,19 @@ from diecast_cavity_align.diecast_ckpt_db import (
     IdempotencyConflictError,
     OptimisticLockError,
     RuleVersionNotFoundError,
+    ShotNotPostedError,
+    WithdrawalConflictError,
 )
+from diecast_cavity_align.die_zone_reducer import RuleVersionMismatchError
 from diecast_cavity_align.engine import DiecastAlignmentEngine
+
+
+WITHDRAW_PATHS = (
+    "/api/v1/diecast/withdraw",
+    "/api/v1/diecast/retract",
+    "/api/v1/diecast/shots/withdraw",
+    "/api/v1/diecast/shots/retract",
+)
 
 
 ROUTE_CATALOG = (
@@ -25,6 +36,26 @@ ROUTE_CATALOG = (
         "summary": "Submit a cavity thermocouple shot batch for alignment and checkpoint commit",
     },
     {
+        "method": "POST",
+        "path": "/api/v1/diecast/withdraw",
+        "summary": "Withdraw a posted bad shot; exact-correct heat-flow variance and cooling valve openings",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/retract",
+        "summary": "Alias of /api/v1/diecast/withdraw using the retraction vocabulary",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/shots/withdraw",
+        "summary": "Nested alias of /api/v1/diecast/withdraw",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/shots/retract",
+        "summary": "Nested alias of /api/v1/diecast/withdraw",
+    },
+    {
         "method": "GET",
         "path": "/api/v1/diecast/checkpoint",
         "summary": "Inspect latest cavity thermal checkpoint, zone summaries, and cooling flows",
@@ -32,7 +63,7 @@ ROUTE_CATALOG = (
     {
         "method": "GET",
         "path": "/api/v1/diecast/audit",
-        "summary": "Inspect SQLite rule versions, shot commit ledger, and audit events",
+        "summary": "Inspect SQLite rule versions, shot commit ledger, withdrawals, and audit events",
     },
     {
         "method": "POST",
@@ -108,6 +139,42 @@ class DiecastHttpRouter:
                 return HTTPStatus.CONFLICT, {"error": str(exc)}
             except (KeyError, ValueError, TypeError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": f"Invalid shot payload: {exc}"}
+
+        if verb == "POST" and path in WITHDRAW_PATHS:
+            payload, err = self._parse_json_body(body)
+            if err is not None:
+                return HTTPStatus.BAD_REQUEST, {"error": err}
+            shot_id = str(
+                payload.get("shot_id")
+                or payload.get("target_shot_id")
+                or payload.get("shot")
+                or ""
+            ).strip()
+            if not shot_id:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "Payload must include non-empty 'shot_id' of an already posted shot"
+                }
+            withdraw_key = payload.get("withdraw_key") or payload.get("idempotency_key") or payload.get("request_id")
+            batch_key = payload.get("batch_key")
+            reason = str(payload.get("reason") or payload.get("note") or "")
+            expected_revision = payload.get("expected_revision")
+            try:
+                result = self._engine.withdraw_shot(
+                    shot_id=shot_id,
+                    reason=reason,
+                    withdraw_key=str(withdraw_key) if withdraw_key else None,
+                    expected_revision=int(expected_revision) if expected_revision is not None else None,
+                    batch_key=str(batch_key) if batch_key else None,
+                )
+                return HTTPStatus.OK, result
+            except ShotNotPostedError as exc:
+                message = str(exc.args[0]) if exc.args else str(exc)
+                return HTTPStatus.NOT_FOUND, {"error": message, "code": "shot_not_posted", "shot_id": shot_id}
+            except (WithdrawalConflictError, OptimisticLockError, IdempotencyConflictError, RuleVersionMismatchError) as exc:
+                message = str(exc.args[0]) if exc.args else str(exc)
+                return HTTPStatus.CONFLICT, {"error": message, "code": "withdrawal_conflict", "shot_id": shot_id}
+            except (KeyError, ValueError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid withdrawal payload: {exc}"}
 
         if verb == "POST" and path == "/api/v1/diecast/rollback":
             payload, err = self._parse_json_body(body)

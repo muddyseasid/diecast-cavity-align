@@ -53,6 +53,7 @@ class FaultReplayReport:
     rollback_isolated: bool
     stale_write_rejected: bool
     retraction_exact: bool
+    shot_withdrawal_exact: bool
     all_passed: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +62,7 @@ class FaultReplayReport:
             "rollback_isolated": self.rollback_isolated,
             "stale_write_rejected": self.stale_write_rejected,
             "retraction_exact": self.retraction_exact,
+            "shot_withdrawal_exact": self.shot_withdrawal_exact,
             "all_passed": self.all_passed,
         }
 

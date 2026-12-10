@@ -71,6 +71,15 @@ Top:                engine.py -> cli.py / http_api.py
 
 - 归约器与调度器仅维护按型腔区数 `Z` 缩放的常量累加器，不保留历史全量样本列表。`benchmark_memory_scaling` 通过 `tracemalloc` 验证 `N` 与 `2N` 规模下峰值内存呈有界线性/近常量增长。
 
+### 3.8 射次级撤回的反事实重建、幂等与并发冲突 (`shot_ledger`, `engine`, `http_api`)
+
+- **入账才允许撤**：每次有效提交在与 `shot_commits`/检查点同一 `BEGIN IMMEDIATE` 事务内写入 `shot_ledger`（每条有效读数一行，保存与归约器相同的 24 位定点 `q_*` 贡献与规范序 `seq`）和 `batch_accumulator_snapshots`（该批归约器的逐区定点累加器）。被水位截断、掩码隔离或非有限/哨兵读数不进台账，撤回请求对其返回 `404 shot_not_posted`。
+- **精确扣减 + 整批反事实重放**：撤回一个射次时，先在该射次所属批次的累加器快照上以当前锚点帧做精确代数扣减（`subtract_quantized_point`，是 `_add_quantized_point` 的严格逆运算；即使坏射次是历史最小锚点，锚点保持不变而矩不变量保证摘要与“从未写入”一致）。随后按 `shot_commits.rowid` 的提交顺序，将各批次修正累加器用满足结合/交换律的 `merge_accumulators` 合并为全局矩，并**逐批复放** `CoolingGradientScheduler.step_once`（每批的样本权重归一、全局 L2 限幅、`0.96^step` 学习率衰减与 `[min_flow, max_flow]` 钳制均按原顺序重现）。因此撤回后的 `variance_flux`、SHA-256 摘要与 `zone_flows` 开度等于“剔除坏射次后的整批结果”，多批次序列中坏批之后的阀位轨迹也被正确校正；撤回不额外消耗调度步号。
+- **复杂度与内存**：撤回热路径为 O(B·Z)（B 为激活版次已提交批数）而非 O(N)，无需在进程内保留全量读数；原始贡献只存于 SQLite 磁盘台账，活态仍只有 O(Z) 累加器与调度状态，满足忙班撤回不拖慢采样、模区内存不膨胀的约束。采样提交路径仅增加同事务的台账批量插入与一份小累加器 JSON。
+- **重试不重复扣减**：`shot_withdrawals` 以 `withdraw_key` 为主键、`(rule_version, shot_id)` 唯一；引擎先按键/射次查收据，命中即返回 `idempotent_replay` 原结果；存储事务内再次校验，同键同射返回重放、同键异射抛 `IdempotencyConflictError`。一次射次生命周期只有一条 `SHOT_WITHDRAWN` 审计与一个撤回检查点修订。
+- **与版本回滚的并发**：引擎级 `RLock` 串行化提交/撤回/回滚，存储级 `BEGIN IMMEDIATE` 与事务内“激活版次 + 当前修订号”复检提供跨进程隔离。序列化顺序为“回滚先于撤回”时，撤回发现射次属于已被作废的非激活版次（或 `expected_revision` 过期）即抛 `WithdrawalConflictError`/`OptimisticLockError` → HTTP `409`，活态与台账不变；“撤回先于回滚”时撤回在旧版次内生效并留痕，随后回滚原子切换激活版次、作废旧版次提交与检查点并恢复目标版次快照，撤回记录作为审计历史保留但不污染目标版次控制状态。冲突窗口之后到达的有效采样走既有 `POST /shots` 路径正常入账，不丢失。
+- **发布策略**：撤回能力的放行准则与核对未完成期间的安全降级（最近已核对开度保持 + 限幅 + 人工确认，而非沿用未核对旧开度或停发冷却）见 `docs/RELEASE_GATE.md`。
+
 ## 4. Phase-2 演进预留挂点
 
 1. **动态混合微批打包对齐（Mixed Micro-Batch Packing）**：在 `shot_cycle_loader` 预留 `channel_group_id` 扩展位，后续支持单次提交混装多套模具变长热电偶序列并按掩码边界分槽归约。
